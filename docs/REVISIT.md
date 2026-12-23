@@ -54,27 +54,44 @@ Push **CLI-first `get` / `show`** as the primary workflow instead of dumping fil
 
 ---
 
-## 3. Keep vs. Drop Matrix
+## 3. Already Good / What to Add / What to Drop
 
-### Keep
-- Single static Go binary, zero Node runtime, compact TSV output (no JSON by default, `NO_COLOR`/non-TTY aware).
-- Persistent sparse Git cache (`--filter=blob:none --sparse --depth 1`) and `well-known` HTTP feed support.
-- Multi-source resolution (`owner/repo/skill`, `github:`, `gitlab:`, local paths, `well-known`, `@<ref|sha>`).
-- `skills-lock.json` / `.skill-lock.json` interop for pinned/linked skills.
-- Opt-in linking (`internal/link`) for agents that require files on disk.
-- Config precedence: `flag > env (MSKILL_*) > config.yaml > default`.
-- Strong test discipline (`go test -race ./...`, local git fixtures, mock HTTP, E2E suite).
+### Already good (keep as-is in spirit)
+| Area | Where in repo | Why it works |
+|---|---|---|
+| Static binary + `exec git` only | `go.mod`, `internal/git/git.go` | Zero Node/CGO overhead; tiny, fast cold start (~50ms vs `npx skills`). |
+| Persistent sparse Git cache | `internal/cache/cache.go` | `--filter=blob:none --sparse --depth 1` avoids re-cloning multi-skill repos. |
+| Well-known HTTP feeds | `internal/wellknown/wellknown.go`, `feed.go` | Clean `BuildFeed`/`WriteFeed` and frontmatter parsing; works without GitHub auth. |
+| Path & name sanitization | `internal/names/names.go` | Shared `SanitizeName` and `SanitizeSubpath` protect against traversal bugs. |
+| Multi-source ref parsing | `internal/resolve/resolve.go` | Supports `owner/repo/skill`, `github:`, `gitlab:`, local paths, and `well-known`. |
+| Lockfile interop | `internal/link/link.go` | Reads/writes `skills-lock.json` / `.skill-lock.json` and hashes folders (`SkillFolderHash`). |
+| Compact TSV search | `internal/api/api.go`, `cmd/search.go` | Pipe-friendly, color/non-TTY aware, supports `--topic`, `--official`, `--owner`. |
+| Fast, green test suite | `*_test.go`, `internal/e2e/` | All 11 tested packages pass in ~1.9s with local git & mock HTTP fixtures. |
 
-### Drop (or merge)
-- Interactive `bcrypt` password ceremony and global `trust_enabled` toggle.
-- Broad `stderr`-as-TTY and `bufio` password fallbacks.
-- Redundant top-level commands:
-  - Fold `cmd/clean.go` into `cmd/cache.go` (`cache clean` / `cache gc`).
-  - Fold `cmd/user.go` (`user add/show/trust`) into `get`, `show`, and `trust` with a single-skill fast path.
-  - Consolidate `cmd/feed.go` and `cmd/share.go` into one optional `feed` command (or drop if self-hosting is out of scope).
-  - Replace standalone `cmd/history.go` with a lightweight event log inside `store` (exposed via `cache ls` / `pin`).
-- Duplicate flag aliases (`--offline`, `--cache`, `--use-cache` → `--offline`).
-- Redundant 5× `--yes` Viper propagation hacks in `cmd/root.go`.
+### What to add (high-leverage gaps)
+| Addition | Purpose | Why it matters |
+|---|---|---|
+| `internal/scan` | Pure-Go static scanner (`CLEAN`/`WARN`/`BLOCK`) | Catches prompt overrides, bidi/zero-width chars, secret reads, and exfil locally with 0 network deps. |
+| `internal/render` | ANSI/control stripping + boundary-framed `show` | Makes `show` safe for agents to read without terminal or prompt delimiter injection. |
+| 3-tier sandbox cache | `MSKILL_CACHE_RO` + writable + `$TMPDIR` fallback | Works on read-only `$HOME`, container seed mounts, and ephemeral CI sandboxes. |
+| Immutable CAS entries | `skills/<sha256>/` + atomic `index.json` | Zero write-on-read, lock-free reads, auto-deduped trees, safe concurrent writers. |
+| Per-hash trust allowlist | `trust allow <source>@<sha256>` | Low-friction proportional gating; automatically invalidates if upstream drifts by 1 line. |
+| `pin` workflow | Explicit `skills-lock.json` pin with exact SHA | Separates ephemeral CLI `get`/`show` from reproducible team repo pins. |
+| Lazy dir creation + lock fallback | Remove startup `EnsureDirs`; degrade on `ENOLCK`/`EOPNOTSUPP` | Fixes immediate failures on read-only/NFS/overlayfs/FUSE/gVisor environments. |
+| Tests for untested pkgs | Add `internal/history` (or `store` event log) & `internal/names` tests | Covers path-traversal edge cases and log truncation/dedup invariants. |
+
+### What to drop (or consolidate)
+| Item | Where in repo | Why drop/merge |
+|---|---|---|
+| `bcrypt` password gate & global `trust_enabled` | `internal/security/security.go` | High friction, weak same-UID boundary (`config.yaml` is editable), inspects nothing. |
+| Weak TTY / password fallbacks | `internal/security/security.go:21-33,114-120` | `stderr`-as-TTY weakens gating; trailing `bufio` fallback shouldn't exist on gated paths. |
+| Hard fail-closed audit lock | `internal/api/api.go:155-200` | Audit timeouts shouldn't force a password prompt; demote to optional advisory signal. |
+| Write-on-read `SaveMeta` | `internal/cache/cache.go`, `wellknown.go:51-65` | Breaks `:ro` mounts just to bump `LastAccess`; use `mtime` instead. |
+| Startup `EnsureDirs` | `cmd/root.go:43` | Fails read-only commands (`version`, `search`, `show`) when `$HOME` is unwritable. |
+| Redundant commands | `cmd/clean.go`, `cmd/user.go`, `cmd/history.go`, `cmd/share.go` | Fold into `cache`, `get`/`show`/`trust`, `store` event log, and optional `feed`. |
+| Duplicate offline/yes flags | `cmd/root.go:64-78,113-128` | Drop `--cache`/`--use-cache` aliases (keep `--offline`) and 5× `--yes` Viper checks. |
+| Monolithic files (>500 lines) | `cmd/get.go`, `cmd/user.go`, `cache.go`, `resolve.go`, `link.go` | Split along single-responsibility package boundaries (<500 lines/file). |
+| Dead/speculative code | `internal/api/api.go:134-143` (`alt` struct) | Small cleanup; remove unused fallback scaffolding during rewrite. |
 
 ---
 
